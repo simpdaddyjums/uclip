@@ -1,0 +1,802 @@
+import logging
+import os
+from datetime import datetime
+from flask import Flask, render_template, request, jsonify, send_file
+from models import (
+    init_db, get_channels, get_channel, add_channel, update_channel,
+    delete_channel, get_downloads, get_download, update_download,
+    add_download, get_all_settings, set_setting, get_setting
+)
+from downloader import get_channel_info, get_channel_videos, get_video_info
+from worker import start_workers, queue_download, check_channels, current_progress
+from config import DOWNLOAD_DIR, QUALITY_PRESETS
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(name)s] %(levelname)s: %(message)s')
+logger = logging.getLogger(__name__)
+
+app = Flask(__name__)
+app.config['SECRET_KEY'] = 'uclip-secret'
+
+
+@app.route('/')
+def index():
+    return render_template('index.html')
+
+
+# --- Channel API ---
+
+@app.route('/api/channels', methods=['GET'])
+def api_get_channels():
+    return jsonify(get_channels())
+
+
+@app.route('/api/channels', methods=['POST'])
+def api_add_channel():
+    data = request.get_json()
+    url = data.get('url', '').strip()
+    if not url:
+        return jsonify({'error': 'URL is required'}), 400
+
+    # Normalize URL
+    if not url.startswith('http'):
+        # Could be a handle like @channelname
+        if url.startswith('@'):
+            url = f'https://www.youtube.com/{url}'
+        else:
+            url = f'https://www.youtube.com/@{url}'
+
+    # Ensure we're pointing to the videos tab
+    if '/videos' not in url:
+        url = url.rstrip('/') + '/videos'
+
+    try:
+        info = get_channel_info(url)
+        if not info:
+            return jsonify({'error': 'Could not find channel'}), 404
+
+        channel_id = add_channel(
+            url=url,
+            name=info['name'],
+            channel_id=info['channel_id'],
+            thumbnail=info['thumbnail'],
+        )
+        return jsonify({'id': channel_id, 'name': info['name']}), 201
+    except Exception as e:
+        logger.error(f"Error adding channel: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/channels/<int:channel_id>', methods=['PUT'])
+def api_update_channel(channel_id):
+    data = request.get_json()
+    channel = get_channel(channel_id)
+    if not channel:
+        return jsonify({'error': 'Channel not found'}), 404
+
+    update_fields = {}
+    if 'auto_download_new' in data:
+        update_fields['auto_download_new'] = 1 if data['auto_download_new'] else 0
+    if 'download_backlog' in data:
+        update_fields['download_backlog'] = 1 if data['download_backlog'] else 0
+    if 'include_streams' in data:
+        update_fields['include_streams'] = 1 if data['include_streams'] else 0
+    if 'auto_delete_days' in data:
+        try:
+            days = int(data['auto_delete_days'])
+            update_fields['auto_delete_days'] = max(0, days)
+        except (ValueError, TypeError):
+            pass
+    if 'auto_tags' in data:
+        tags = data['auto_tags']
+        if isinstance(tags, list):
+            tags = ','.join(t.strip().upper() for t in tags if t.strip())
+        update_fields['auto_tags'] = tags
+    if 'auto_clip' in data:
+        update_fields['auto_clip'] = 1 if data['auto_clip'] else 0
+    if 'clip_count' in data:
+        try:
+            update_fields['clip_count'] = max(1, min(10, int(data['clip_count'])))
+        except (ValueError, TypeError):
+            pass
+    if 'clip_min_sec' in data:
+        try:
+            update_fields['clip_min_sec'] = max(1, min(300, int(data['clip_min_sec'])))
+        except (ValueError, TypeError):
+            pass
+    if 'clip_max_sec' in data:
+        try:
+            update_fields['clip_max_sec'] = max(1, min(300, int(data['clip_max_sec'])))
+        except (ValueError, TypeError):
+            pass
+    if 'quality' in data:
+        update_fields['quality'] = data['quality']
+
+    if update_fields:
+        update_channel(channel_id, **update_fields)
+
+    return jsonify({'ok': True})
+
+
+@app.route('/api/channels/<int:channel_id>', methods=['DELETE'])
+def api_delete_channel(channel_id):
+    channel = get_channel(channel_id)
+    if not channel:
+        return jsonify({'error': 'Channel not found'}), 404
+    delete_channel(channel_id)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/channels/<int:channel_id>/check', methods=['POST'])
+def api_check_channel(channel_id):
+    """Manually trigger a channel check and queue downloads."""
+    channel = get_channel(channel_id)
+    if not channel:
+        return jsonify({'error': 'Channel not found'}), 404
+
+    try:
+        include_streams = bool(channel.get('include_streams', 0))
+        videos = get_channel_videos(channel['url'], include_streams=include_streams)
+        from datetime import datetime
+        update_channel(channel_id, video_count=len(videos),
+                       last_checked=datetime.now().isoformat())
+
+        quality = channel['quality'] or get_setting('default_quality', 'best')
+        auto_tags = channel.get('auto_tags', '')
+
+        # Build CLIP tag if auto_clip is enabled
+        if channel.get('auto_clip'):
+            clip_count = channel.get('clip_count') or int(get_setting('default_clip_count', '3'))
+            clip_min = channel.get('clip_min_sec') or int(get_setting('default_clip_min', '15'))
+            clip_max = channel.get('clip_max_sec') or int(get_setting('default_clip_max', '60'))
+            clip_tag = f"CLIP-{clip_count}-{clip_min}-{clip_max}"
+            auto_tags = f"{clip_tag},{auto_tags}" if auto_tags else clip_tag
+
+        queued = 0
+        for video in videos:
+            dl_id = add_download(
+                video_id=video['video_id'],
+                title=video['title'],
+                url=video['url'],
+                channel_name=channel['name'],
+                channel_id=channel['id'],
+                quality=quality,
+                upload_date=video.get('upload_date', ''),
+                tags=auto_tags,
+            )
+            dl = get_download(dl_id)
+            if dl and dl['status'] == 'queued':
+                queue_download(dl_id)
+                queued += 1
+
+        return jsonify({'ok': True, 'videos_found': len(videos), 'queued': queued})
+    except Exception as e:
+        logger.error(f"Error checking channel: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+# --- Download API ---
+
+@app.route('/api/download', methods=['POST'])
+def api_download():
+    """Queue one or more manual URL downloads. URLs can be comma-separated."""
+    data = request.get_json()
+    raw_url = data.get('url', '').strip()
+    quality = data.get('quality', get_setting('default_quality', 'best'))
+    priority = 1 if data.get('priority') else 0
+    tags_list = data.get('tags', [])
+    if isinstance(tags_list, list):
+        tags = ','.join(t.strip().upper() for t in tags_list if t.strip())
+    else:
+        tags = str(tags_list).strip().upper()
+
+    if not raw_url:
+        return jsonify({'error': 'URL is required'}), 400
+
+    # Split by comma for multi-URL support
+    urls = [u.strip() for u in raw_url.split(',') if u.strip()]
+    results = []
+    errors = []
+
+    for url in urls:
+        try:
+            info = get_video_info(url)
+            if not info:
+                errors.append(f"Could not get info for: {url}")
+                continue
+
+            dl_id = add_download(
+                video_id=info['video_id'],
+                title=info['title'],
+                url=url,
+                channel_name=info['channel'],
+                quality=quality,
+                upload_date=info.get('upload_date', ''),
+                priority=priority,
+                tags=tags,
+            )
+
+            dl = get_download(dl_id)
+            if dl and dl['status'] == 'queued':
+                queue_download(dl_id, priority=priority)
+
+            results.append({
+                'id': dl_id,
+                'title': info['title'],
+                'channel': info['channel'],
+            })
+        except Exception as e:
+            logger.error(f"Error queuing {url}: {e}")
+            errors.append(f"{url}: {str(e)}")
+
+    if not results and errors:
+        return jsonify({'error': '; '.join(errors)}), 500
+
+    return jsonify({
+        'queued': results,
+        'count': len(results),
+        'errors': errors,
+        'title': results[0]['title'] if len(results) == 1 else f"{len(results)} videos",
+    }), 201
+
+
+@app.route('/api/download/direct', methods=['POST'])
+def api_download_direct():
+    """Download a video and stream it directly to the browser (no server storage)."""
+    import subprocess
+    import tempfile
+    from downloader import get_quality_format
+
+    data = request.get_json()
+    url = data.get('url', '').strip()
+    quality = data.get('quality', get_setting('default_quality', 'best'))
+
+    if not url:
+        return jsonify({'error': 'URL is required'}), 400
+
+    try:
+        info = get_video_info(url)
+        if not info:
+            return jsonify({'error': 'Could not get video info'}), 404
+
+        # Download to a temp file, then stream it
+        fmt = get_quality_format(quality)
+        is_audio = quality == 'audio'
+        ext = 'mp3' if is_audio else 'mp4'
+        safe_title = info['title'].replace('/', '-').replace('\\', '-')[:100]
+
+        with tempfile.NamedTemporaryFile(suffix=f'.{ext}', delete=False) as tmp:
+            tmp_path = tmp.name
+
+        cmd = [
+            'yt-dlp', '-f', fmt,
+            '-o', tmp_path,
+            '--merge-output-format', 'mp4' if not is_audio else 'webm',
+        ]
+        if is_audio:
+            cmd += ['--extract-audio', '--audio-format', 'mp3']
+        cmd.append(url)
+
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        if result.returncode != 0:
+            return jsonify({'error': f'Download failed: {result.stderr[-300:]}'}), 500
+
+        response = send_file(
+            tmp_path,
+            as_attachment=True,
+            download_name=f"{safe_title}.{ext}",
+        )
+
+        # Clean up temp file after sending
+        @response.call_on_close
+        def cleanup():
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+        return response
+    except Exception as e:
+        logger.error(f"Direct download error: {e}")
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/downloads', methods=['GET'])
+def api_get_downloads():
+    status = request.args.get('status')
+    channel_id = request.args.get('channel_id', type=int)
+    limit = request.args.get('limit', 100, type=int)
+    offset = request.args.get('offset', 0, type=int)
+    sort = request.args.get('sort', 'created_at')
+    order = request.args.get('order', 'DESC')
+    tag = request.args.get('tag')
+    downloads = get_downloads(status=status, channel_id=channel_id,
+                              limit=limit, offset=offset,
+                              sort=sort, order=order, tag=tag)
+
+    # Inject live progress and thumbnail URLs
+    for dl in downloads:
+        if dl['id'] in current_progress:
+            dl['progress'] = current_progress[dl['id']]['progress']
+            dl['progress_text'] = current_progress[dl['id']]['text']
+        # YouTube thumbnail from video_id
+        if dl.get('video_id'):
+            dl['thumbnail'] = f"https://img.youtube.com/vi/{dl['video_id']}/mqdefault.jpg"
+
+    return jsonify(downloads)
+
+
+@app.route('/api/downloads/<int:download_id>', methods=['GET'])
+def api_get_download(download_id):
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+
+    if dl['id'] in current_progress:
+        dl['progress'] = current_progress[dl['id']]['progress']
+        dl['progress_text'] = current_progress[dl['id']]['text']
+
+    return jsonify(dl)
+
+
+@app.route('/api/downloads/<int:download_id>/retry', methods=['POST'])
+def api_retry_download(download_id):
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+    if dl['status'] not in ('failed',):
+        return jsonify({'error': 'Can only retry failed downloads'}), 400
+
+    update_download(download_id, status='queued', progress=0, error='',
+                    progress_text='Retrying...')
+    queue_download(download_id)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/downloads/clear', methods=['POST'])
+def api_clear_downloads():
+    """Bulk delete downloads. Faster than individual deletes."""
+    from models import get_db
+    data = request.get_json() or {}
+    status_filter = data.get('status')  # Optional: only clear this status
+
+    conn = get_db()
+    if status_filter:
+        rows = conn.execute(
+            "SELECT id, file_path, transcript_path FROM downloads WHERE status = ?",
+            (status_filter,)
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT id, file_path, transcript_path FROM downloads"
+        ).fetchall()
+
+    deleted = 0
+    for row in rows:
+        # Delete files
+        for path_key in ['file_path', 'transcript_path']:
+            path = row[path_key]
+            if path and os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            # Also remove analysis and transcript txt
+            if path:
+                base = os.path.splitext(path)[0]
+                for suffix in ['.analysis.txt', '.transcript.txt']:
+                    p = base + suffix
+                    if os.path.exists(p):
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+
+    # Bulk delete from DB
+    if status_filter:
+        conn.execute("DELETE FROM downloads WHERE status = ?", (status_filter,))
+    else:
+        conn.execute("DELETE FROM downloads")
+    conn.commit()
+    deleted = len(rows)
+    conn.close()
+
+    return jsonify({'ok': True, 'deleted': deleted})
+
+
+@app.route('/api/downloads/<int:download_id>/prioritize', methods=['POST'])
+def api_prioritize_download(download_id):
+    """Move a queued download to the top of the queue."""
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+    if dl['status'] != 'queued':
+        return jsonify({'error': 'Can only prioritize queued downloads'}), 400
+
+    update_download(download_id, priority=1)
+    queue_download(download_id, priority=1)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/downloads/<int:download_id>', methods=['DELETE'])
+def api_delete_download(download_id):
+    """Delete a download and optionally its files."""
+    from models import delete_download
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+
+    # Delete files from disk
+    if dl['file_path'] and os.path.exists(dl['file_path']):
+        try:
+            os.remove(dl['file_path'])
+        except OSError:
+            pass
+    if dl['transcript_path'] and os.path.exists(dl['transcript_path']):
+        try:
+            os.remove(dl['transcript_path'])
+        except OSError:
+            pass
+    # Also remove analysis and clean transcript files
+    base = os.path.splitext(dl['file_path'])[0] if dl['file_path'] else ''
+    for suffix in ['.analysis.txt', '.transcript.txt']:
+        path = base + suffix
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    delete_download(download_id)
+    return jsonify({'ok': True})
+
+
+def _parse_clip_filename(filename):
+    """Parse a clip filename into readable parts.
+    Input: '2026-04-05_valoRANT_clip3_Back-to-Back_Highlight_Plays.mp4'
+    Returns: {'date': '2026-04-05', 'video_title': 'valoRANT', 'clip_num': 3, 'clip_title': 'Back to Back Highlight Plays'}
+    """
+    import re
+    name = os.path.splitext(filename)[0]
+    # Extract date prefix
+    date_match = re.match(r'(\d{4}-\d{2}-\d{2})_(.*)', name)
+    date = ''
+    rest = name
+    if date_match:
+        date = date_match.group(1)
+        rest = date_match.group(2)
+    # Extract clip number and title
+    clip_match = re.search(r'_clip(\d+)_(.*)', rest)
+    if clip_match:
+        video_title = rest[:clip_match.start()]
+        clip_num = int(clip_match.group(1))
+        clip_title = clip_match.group(2).replace('_', ' ')
+    else:
+        video_title = rest
+        clip_num = 0
+        clip_title = ''
+    video_title = video_title.replace('_', ' ')
+    return {
+        'date': date,
+        'video_title': video_title,
+        'clip_num': clip_num,
+        'clip_title': clip_title or video_title,
+    }
+
+
+@app.route('/api/clips', methods=['GET'])
+def api_get_clips():
+    """List clip files from the downloads directory."""
+    import glob
+    sort = request.args.get('sort', 'created')
+    order = request.args.get('order', 'DESC')
+    clips = []
+    clips_files = glob.glob(os.path.join(DOWNLOAD_DIR, '*/clips/*.mp4'))
+    for clip_path in clips_files:
+        rel_path = os.path.relpath(clip_path, DOWNLOAD_DIR)
+        parts = rel_path.split(os.sep)
+        channel = parts[0] if len(parts) > 2 else ''
+        filename = os.path.basename(clip_path)
+        parsed = _parse_clip_filename(filename)
+        size = os.path.getsize(clip_path)
+        created = datetime.fromtimestamp(os.path.getmtime(clip_path)).isoformat()
+
+        clips.append({
+            'path': clip_path,
+            'filename': filename,
+            'channel': channel,
+            'title': parsed['clip_title'],
+            'video_title': parsed['video_title'],
+            'clip_num': parsed['clip_num'],
+            'date': parsed['date'],
+            'size': size,
+            'created': created,
+        })
+
+    # Sort
+    reverse = order == 'DESC'
+    if sort == 'channel':
+        clips.sort(key=lambda c: c['channel'].lower(), reverse=reverse)
+    elif sort == 'title':
+        clips.sort(key=lambda c: c['title'].lower(), reverse=reverse)
+    elif sort == 'date':
+        clips.sort(key=lambda c: c['date'], reverse=reverse)
+    elif sort == 'size':
+        clips.sort(key=lambda c: c['size'], reverse=reverse)
+    else:  # created
+        clips.sort(key=lambda c: c['created'], reverse=reverse)
+
+    return jsonify(clips)
+
+
+@app.route('/api/clips/play', methods=['GET'])
+def api_play_clip():
+    """Stream a clip file for playback in the browser."""
+    clip_path = request.args.get('path', '')
+    if not clip_path or not os.path.exists(clip_path):
+        return jsonify({'error': 'Clip not found'}), 404
+    real_path = os.path.realpath(clip_path)
+    real_dl = os.path.realpath(DOWNLOAD_DIR)
+    if not real_path.startswith(real_dl):
+        return jsonify({'error': 'Access denied'}), 403
+    return send_file(real_path, mimetype='video/mp4')
+
+
+@app.route('/api/clips/thumbnail', methods=['GET'])
+def api_clip_thumbnail():
+    """Generate and serve a thumbnail for a clip (extracted from first frame)."""
+    import subprocess
+    import tempfile
+    clip_path = request.args.get('path', '')
+    if not clip_path or not os.path.exists(clip_path):
+        return jsonify({'error': 'Clip not found'}), 404
+    real_path = os.path.realpath(clip_path)
+    real_dl = os.path.realpath(DOWNLOAD_DIR)
+    if not real_path.startswith(real_dl):
+        return jsonify({'error': 'Access denied'}), 403
+
+    # Check for cached thumbnail
+    thumb_path = os.path.splitext(clip_path)[0] + '.thumb.jpg'
+    if not os.path.exists(thumb_path):
+        try:
+            subprocess.run(
+                ['ffmpeg', '-y', '-ss', '1', '-i', clip_path,
+                 '-vframes', '1', '-q:v', '5',
+                 '-vf', 'scale=320:-1', thumb_path],
+                capture_output=True, timeout=10
+            )
+        except Exception:
+            # Return a 1x1 transparent pixel if thumbnail generation fails
+            return send_file(
+                __import__('io').BytesIO(b'\xff\xd8\xff\xe0\x00\x10JFIF'),
+                mimetype='image/jpeg'
+            )
+    if os.path.exists(thumb_path):
+        return send_file(thumb_path, mimetype='image/jpeg')
+    return jsonify({'error': 'Thumbnail generation failed'}), 500
+
+
+@app.route('/api/clips/delete', methods=['POST'])
+def api_delete_clip():
+    """Delete a clip file."""
+    data = request.get_json()
+    clip_path = data.get('path', '')
+    if not clip_path or not os.path.exists(clip_path):
+        return jsonify({'error': 'Clip not found'}), 404
+    real_path = os.path.realpath(clip_path)
+    real_dl = os.path.realpath(DOWNLOAD_DIR)
+    if not real_path.startswith(real_dl):
+        return jsonify({'error': 'Access denied'}), 403
+    try:
+        os.remove(clip_path)
+        # Also remove thumbnail if it exists
+        thumb = os.path.splitext(clip_path)[0] + '.thumb.jpg'
+        if os.path.exists(thumb):
+            os.remove(thumb)
+        return jsonify({'ok': True})
+    except OSError as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/downloads/<int:download_id>/file', methods=['GET'])
+def api_download_file(download_id):
+    """Serve a completed download to the browser."""
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+    if dl['status'] != 'completed' or not dl['file_path']:
+        return jsonify({'error': 'File not available'}), 404
+    if not os.path.exists(dl['file_path']):
+        return jsonify({'error': 'File not found on disk'}), 404
+    return send_file(dl['file_path'], as_attachment=True)
+
+
+@app.route('/api/downloads/<int:download_id>/transcript', methods=['GET'])
+def api_download_transcript(download_id):
+    """Serve a transcript file to the browser."""
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+    if not dl['transcript_path'] or not os.path.exists(dl['transcript_path']):
+        return jsonify({'error': 'Transcript not available'}), 404
+    return send_file(dl['transcript_path'], as_attachment=True)
+
+
+# --- Tags API ---
+
+def _strip_tags_from_filename(filename):
+    """Remove all [TAG] patterns from a filename."""
+    import re
+    return re.sub(r'\s*\[[A-Z0-9_]+\]', '', filename)
+
+
+def _add_tags_to_filename(filename, tags):
+    """Add [TAG] suffixes to a filename before the extension."""
+    if not tags:
+        return filename
+    base, ext = os.path.splitext(filename)
+    # Strip any existing tags first
+    import re
+    base = re.sub(r'\s*\[[A-Z0-9_]+\]', '', base)
+    tag_str = ' '.join(f'[{t.upper()}]' for t in tags)
+    return f"{base} {tag_str}{ext}"
+
+
+@app.route('/api/downloads/<int:download_id>/tags', methods=['PUT'])
+def api_update_tags(download_id):
+    dl = get_download(download_id)
+    if not dl:
+        return jsonify({'error': 'Not found'}), 404
+    data = request.get_json()
+    new_tags = data.get('tags', [])
+    # Normalize: uppercase, strip whitespace, filter empty
+    new_tags = [t.strip().upper() for t in new_tags if t.strip()]
+
+    old_file = dl['file_path']
+    old_transcript = dl['transcript_path']
+
+    update_fields = {'tags': ','.join(new_tags)}
+
+    # Rename video file if it exists
+    if old_file and os.path.exists(old_file):
+        directory = os.path.dirname(old_file)
+        old_basename = os.path.basename(old_file)
+        clean_name = _strip_tags_from_filename(old_basename)
+        new_basename = _add_tags_to_filename(clean_name, new_tags)
+        new_file = os.path.join(directory, new_basename)
+        if new_file != old_file:
+            try:
+                os.rename(old_file, new_file)
+                update_fields['file_path'] = new_file
+                logger.info(f"Renamed: {old_basename} -> {new_basename}")
+            except OSError as e:
+                logger.error(f"Failed to rename {old_file}: {e}")
+                return jsonify({'error': f'Failed to rename file: {e}'}), 500
+
+    # Rename transcript file if it exists
+    if old_transcript and os.path.exists(old_transcript):
+        directory = os.path.dirname(old_transcript)
+        old_tbasename = os.path.basename(old_transcript)
+        clean_tname = _strip_tags_from_filename(old_tbasename)
+        new_tbasename = _add_tags_to_filename(clean_tname, new_tags)
+        new_transcript = os.path.join(directory, new_tbasename)
+        if new_transcript != old_transcript:
+            try:
+                os.rename(old_transcript, new_transcript)
+                update_fields['transcript_path'] = new_transcript
+            except OSError as e:
+                logger.error(f"Failed to rename transcript {old_transcript}: {e}")
+
+    update_download(download_id, **update_fields)
+    return jsonify({'ok': True, 'tags': new_tags})
+
+
+# --- Settings API ---
+
+@app.route('/api/settings', methods=['GET'])
+def api_get_settings():
+    settings = get_all_settings()
+    settings['download_dir'] = DOWNLOAD_DIR
+    settings['quality_options'] = list(QUALITY_PRESETS.keys())
+    return jsonify(settings)
+
+
+@app.route('/api/settings', methods=['PUT'])
+def api_update_settings():
+    data = request.get_json()
+    if 'default_quality' in data:
+        if data['default_quality'] in QUALITY_PRESETS:
+            set_setting('default_quality', data['default_quality'])
+    if 'check_schedule' in data:
+        if data['check_schedule'] in ('interval', 'schedule'):
+            set_setting('check_schedule', data['check_schedule'])
+    if 'check_interval_hours' in data:
+        try:
+            hours = float(data['check_interval_hours'])
+            if 0.5 <= hours <= 168:
+                set_setting('check_interval_hours', str(hours))
+        except (ValueError, TypeError):
+            pass
+    if 'check_time' in data:
+        import re
+        if re.match(r'^\d{2}:\d{2}$', str(data['check_time'])):
+            set_setting('check_time', data['check_time'])
+    if 'check_frequency' in data:
+        allowed_freq = ('every_6h', 'every_12h', 'daily', 'every_other_day', 'weekly', 'monthly')
+        if data['check_frequency'] in allowed_freq:
+            set_setting('check_frequency', data['check_frequency'])
+    if 'throttled_rate' in data:
+        try:
+            rate = int(data['throttled_rate'])
+            set_setting('throttled_rate', str(max(0, rate)))
+        except (ValueError, TypeError):
+            pass
+    if 'max_download_speed' in data:
+        try:
+            speed = float(data['max_download_speed'])
+            set_setting('max_download_speed', str(max(0, speed)))
+        except (ValueError, TypeError):
+            pass
+    if 'sleep_between_downloads' in data:
+        try:
+            secs = float(data['sleep_between_downloads'])
+            set_setting('sleep_between_downloads', str(max(0, secs)))
+        except (ValueError, TypeError):
+            pass
+    if 'sleep_randomize' in data:
+        set_setting('sleep_randomize', '1' if data['sleep_randomize'] else '0')
+    if 'show_clips' in data:
+        set_setting('show_clips', '1' if data['show_clips'] else '0')
+    if 'ai_clipping_enabled' in data:
+        set_setting('ai_clipping_enabled', '1' if data['ai_clipping_enabled'] else '0')
+    if 'default_clip_count' in data:
+        try:
+            set_setting('default_clip_count', str(max(1, min(10, int(data['default_clip_count'])))))
+        except (ValueError, TypeError):
+            pass
+    if 'default_clip_min' in data:
+        try:
+            set_setting('default_clip_min', str(max(1, min(300, int(data['default_clip_min'])))))
+        except (ValueError, TypeError):
+            pass
+    if 'default_clip_max' in data:
+        try:
+            set_setting('default_clip_max', str(max(1, min(300, int(data['default_clip_max'])))))
+        except (ValueError, TypeError):
+            pass
+    return jsonify(get_all_settings())
+
+
+def reset_stuck_downloads():
+    """Reset any downloads stuck in 'downloading' state from a previous crash."""
+    from models import get_db
+    conn = get_db()
+    count = conn.execute(
+        "UPDATE downloads SET status='queued', progress=0, progress_text='Requeued after restart' "
+        "WHERE status='downloading'"
+    ).rowcount
+    conn.commit()
+    conn.close()
+    if count:
+        logger.info(f"Reset {count} stuck download(s) to queued")
+
+
+def requeue_pending_downloads():
+    """Push all 'queued' downloads into the worker queue on startup."""
+    from models import get_db
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT id, priority FROM downloads WHERE status = 'queued' ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    conn.close()
+    for row in rows:
+        queue_download(row['id'], priority=row['priority'])
+    if rows:
+        logger.info(f"Re-queued {len(rows)} pending download(s) into worker")
+
+
+if __name__ == '__main__':
+    init_db()
+    reset_stuck_downloads()
+    start_workers()
+    requeue_pending_downloads()
+    app.run(host='0.0.0.0', port=5000, debug=False)

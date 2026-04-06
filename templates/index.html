@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>UClip</title>
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='1' y='1' width='30' height='30' rx='7' fill='%230a1118' stroke='%2300d4ff' stroke-width='1'/><polygon points='13,10 13,22 23,16' fill='%2300d4ff'/></svg>">
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <div class="app">
+        <header class="header">
+            <div class="logo">
+                <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+                    <rect x="1" y="1" width="30" height="30" rx="7" fill="#0a1118" stroke="#00d4ff" stroke-width="1"/>
+                    <polygon points="13,10 13,22 23,16" fill="#00d4ff"/>
+                </svg>
+                <h1>UClip</h1>
+            </div>
+            <nav class="tabs">
+                <button class="tab active" data-tab="channels">Channels</button>
+                <button class="tab" data-tab="download">Download</button>
+                <button class="tab" data-tab="queue">Queue</button>
+                <button class="tab" data-tab="clips" id="clips-tab" style="display:none">Clips</button>
+                <button class="tab" data-tab="settings">Settings</button>
+            </nav>
+        </header>
+
+        <main class="content">
+            <!-- Channels Tab -->
+            <section id="tab-channels" class="tab-content active">
+                <div class="section-header">
+                    <h2>YouTube Channels</h2>
+                    <button class="btn btn-primary" onclick="showAddChannel()">+ Add Channel</button>
+                </div>
+
+                <div id="add-channel-form" class="card" style="display:none;">
+                    <h3>Add Channel</h3>
+                    <div class="form-row">
+                        <input type="text" id="channel-url" placeholder="Channel URL, handle (@name), or name" class="input-full">
+                        <button class="btn btn-primary" onclick="addChannel()">Add</button>
+                        <button class="btn btn-ghost" onclick="hideAddChannel()">Cancel</button>
+                    </div>
+                    <p class="hint">Examples: https://youtube.com/@channel, @channelname, channelname</p>
+                </div>
+
+                <div id="channels-list" class="channels-grid">
+                    <div class="empty-state">Loading channels...</div>
+                </div>
+            </section>
+
+            <!-- Download Tab -->
+            <section id="tab-download" class="tab-content">
+                <h2>Download Video</h2>
+                <div class="card">
+                    <div class="form-group">
+                        <label>YouTube URL(s)</label>
+                        <input type="text" id="download-url" placeholder="https://youtube.com/watch?v=... (separate multiple with commas)" class="input-full">
+                    </div>
+                    <div class="form-group">
+                        <label>Quality</label>
+                        <select id="download-quality" class="select">
+                            <option value="best">Best Available</option>
+                            <option value="1080p">1080p</option>
+                            <option value="720p">720p</option>
+                            <option value="480p">480p</option>
+                            <option value="audio">Audio Only (MP3)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Tags</label>
+                        <input type="text" id="download-tags" placeholder="e.g. CLIP, HIGHLIGHT" class="input-full">
+                        <p class="hint">Comma-separated tags to apply to this download (optional)</p>
+                    </div>
+                    <div id="download-ai-clip-group" style="display:none">
+                        <div class="form-group">
+                            <label class="checkbox-label">
+                                <input type="checkbox" id="download-ai-clip" onchange="toggleDownloadClipOptions()">
+                                AI Clip this video
+                            </label>
+                        </div>
+                        <div id="download-clip-options" style="display:none">
+                            <div class="form-row" style="gap:12px;margin-bottom:14px">
+                                <div class="form-group" style="margin:0">
+                                    <label>Clips</label>
+                                    <input type="number" id="download-clip-count" min="1" max="10" value="3" class="input-sm">
+                                </div>
+                                <div class="form-group" style="margin:0">
+                                    <label>Min seconds</label>
+                                    <input type="number" id="download-clip-min" min="1" max="300" value="15" class="input-sm">
+                                </div>
+                                <div class="form-group" style="margin:0">
+                                    <label>Max seconds</label>
+                                    <input type="number" id="download-clip-max" min="1" max="300" value="60" class="input-sm">
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="download-priority">
+                            Place at top of queue
+                        </label>
+                    </div>
+                    <div id="download-preview" class="download-preview" style="display:none;"></div>
+                    <div class="form-actions" style="display:flex;gap:10px;flex-wrap:wrap">
+                        <button class="btn btn-primary btn-lg" onclick="startDownload()">Download to server</button>
+                        <button class="btn btn-lg" onclick="directDownload()">Download to browser</button>
+                    </div>
+                    <p class="hint" style="margin-top:8px">"Download to server" saves to your UClip library. "Download to browser" downloads directly to this device (single URL only).</p>
+                </div>
+            </section>
+
+            <!-- Queue Tab -->
+            <section id="tab-queue" class="tab-content">
+                <div class="section-header">
+                    <h2>Download Queue</h2>
+                    <div class="queue-filters">
+                        <button class="btn btn-sm active" data-filter="all" onclick="filterQueue('all')">All</button>
+                        <button class="btn btn-sm" data-filter="downloading" onclick="filterQueue('downloading')">Active</button>
+                        <button class="btn btn-sm" data-filter="queued" onclick="filterQueue('queued')">Queued</button>
+                        <button class="btn btn-sm" data-filter="completed" onclick="filterQueue('completed')">Completed</button>
+                        <button class="btn btn-sm" data-filter="failed" onclick="filterQueue('failed')">Failed</button>
+                    </div>
+                </div>
+                <div class="queue-bulk-bar" id="queue-bulk-bar">
+                    <label class="checkbox-label" style="font-size:12px">
+                        <input type="checkbox" id="queue-select-all" onchange="toggleSelectAll()">
+                        Select all
+                    </label>
+                    <span id="queue-selected-count" class="queue-selected-count"></span>
+                    <button class="btn btn-sm btn-danger" onclick="deleteSelected()">Delete selected</button>
+                    <span style="flex:1"></span>
+                    <button class="btn btn-sm btn-danger" onclick="clearQueue()">Clear all</button>
+                </div>
+                <div class="queue-sort">
+                    <span>Sort by:</span>
+                    <select id="queue-sort" class="select" onchange="loadQueue()">
+                        <option value="created_at:DESC">Download date (newest)</option>
+                        <option value="created_at:ASC">Download date (oldest)</option>
+                        <option value="upload_date:DESC">Publish date (newest)</option>
+                        <option value="upload_date:ASC">Publish date (oldest)</option>
+                        <option value="title:ASC">Title (A-Z)</option>
+                        <option value="channel_name:ASC">Channel (A-Z)</option>
+                        <option value="tags:ASC">Tag</option>
+                    </select>
+                </div>
+                <div id="queue-list" class="queue-list">
+                    <div class="empty-state">Loading...</div>
+                </div>
+            </section>
+
+            <!-- Clips Tab -->
+            <section id="tab-clips" class="tab-content">
+                <div class="section-header">
+                    <h2>Clips</h2>
+                    <div class="queue-sort">
+                        <span>Sort by:</span>
+                        <select id="clips-sort" class="select" onchange="loadClips()">
+                            <option value="created:DESC">Newest first</option>
+                            <option value="created:ASC">Oldest first</option>
+                            <option value="channel:ASC">Channel (A-Z)</option>
+                            <option value="title:ASC">Title (A-Z)</option>
+                            <option value="date:DESC">Video date (newest)</option>
+                            <option value="size:DESC">Size (largest)</option>
+                        </select>
+                    </div>
+                </div>
+                <div id="clips-list" class="clips-grid">
+                    <div class="empty-state">Loading clips...</div>
+                </div>
+            </section>
+
+            <!-- Clip Player Modal (outside tabs so it overlays everything) -->
+            <div id="clip-player-modal" class="clip-player-modal" style="display:none">
+                <div class="clip-player-backdrop" onclick="closeClipPlayer()"></div>
+                <div class="clip-player-content">
+                    <div class="clip-player-header">
+                        <h3 id="clip-player-title"></h3>
+                        <button class="btn btn-ghost" onclick="closeClipPlayer()">&times;</button>
+                    </div>
+                    <video id="clip-player-video" controls autoplay class="clip-player-video"></video>
+                </div>
+            </div>
+
+            <!-- Settings Tab -->
+            <section id="tab-settings" class="tab-content">
+                <h2>Settings</h2>
+                <div class="card">
+                    <div class="form-group">
+                        <label>Default Video Quality</label>
+                        <select id="settings-quality" class="select" onchange="saveSettings()">
+                            <option value="best">Best Available</option>
+                            <option value="1080p">1080p</option>
+                            <option value="720p">720p</option>
+                            <option value="480p">480p</option>
+                            <option value="audio">Audio Only (MP3)</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>Channel Check Mode</label>
+                        <select id="settings-check-schedule" class="select" onchange="toggleScheduleMode(); saveSettings()">
+                            <option value="interval">Simple interval</option>
+                            <option value="schedule">Scheduled time</option>
+                        </select>
+                    </div>
+                    <div id="schedule-interval-group" class="form-group">
+                        <label>Check Every (hours)</label>
+                        <input type="number" id="settings-interval" min="0.5" max="168" step="0.5" value="6" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">How often to check channels for new videos (0.5 - 168 hours)</p>
+                    </div>
+                    <div id="schedule-time-group" style="display:none;">
+                        <div class="form-group">
+                            <label>Check Frequency</label>
+                            <select id="settings-check-frequency" class="select" onchange="saveSettings()">
+                                <option value="every_6h">Every 6 hours</option>
+                                <option value="every_12h">Every 12 hours</option>
+                                <option value="daily">Daily</option>
+                                <option value="every_other_day">Every other day</option>
+                                <option value="weekly">Weekly</option>
+                                <option value="monthly">Monthly</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>Check Time</label>
+                            <input type="time" id="settings-check-time" value="03:00" class="input-sm" onchange="saveSettings()">
+                            <p class="hint">Time of day to check for new videos (container's local time)</p>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Download Directory</label>
+                        <div id="settings-download-dir" class="info-value">/downloads</div>
+                        <p class="hint">Set via DOWNLOAD_DIR environment variable in docker-compose.yml</p>
+                    </div>
+                </div>
+
+                <h3 class="settings-section-title">Speed &amp; Throttle Workarounds</h3>
+                <div class="card">
+                    <div class="form-group">
+                        <label>Minimum Download Speed (KB/s)</label>
+                        <input type="number" id="settings-throttled-rate" min="0" max="10000" step="10" value="0" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">If download speed drops below this threshold, yt-dlp will abort and retry with a fresh connection. This helps when YouTube throttles mid-download. Set to 0 to disable. Try 100-500 KB/s as a starting point.</p>
+                    </div>
+                    <div class="form-group">
+                        <label>Max Download Speed (MB/s)</label>
+                        <input type="number" id="settings-max-speed" min="0" max="1000" step="0.5" value="0" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">Limit download speed to avoid triggering YouTube's rate limiter. Set to 0 for unlimited. Try 2-5 MB/s if you're getting throttled frequently.</p>
+                    </div>
+                    <div class="form-group">
+                        <label>Sleep Between Downloads (seconds)</label>
+                        <input type="number" id="settings-sleep" min="0" max="300" step="1" value="0" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">Pause between each download to avoid triggering YouTube's rate limiter. Adding 5-30 seconds can help when downloading many videos. Set to 0 to disable.</p>
+                    </div>
+                    <div class="form-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="settings-sleep-randomize" onchange="saveSettings()">
+                            Randomize sleep duration
+                        </label>
+                        <p class="hint">Varies the sleep time randomly between 50% and 150% of the value above, making download patterns look more natural to YouTube.</p>
+                    </div>
+                </div>
+
+                <h3 class="settings-section-title">Claude Integration</h3>
+                <div class="card">
+                    <p class="hint" style="margin-bottom:12px">These settings are for the UClip-Claude auto-clipping integration. If you haven't set that up, you can ignore this section.</p>
+                    <div class="form-group">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="settings-ai-clipping" onchange="toggleAiClipping(); saveSettings()">
+                            Enable AI Clipping
+                        </label>
+                        <p class="hint">Adds AI clipping controls to channels and downloads. Will not work without the backend Claude integration running.</p>
+                    </div>
+                    <div id="ai-clipping-defaults" style="display:none">
+                        <div class="form-group">
+                            <label>Default Clips Per Video</label>
+                            <input type="number" id="settings-clip-count" min="1" max="10" value="3" class="input-sm" onchange="saveSettings()">
+                        </div>
+                        <div class="form-group">
+                            <label>Default Min Clip Length (seconds)</label>
+                            <input type="number" id="settings-clip-min" min="1" max="300" value="15" class="input-sm" onchange="saveSettings()">
+                        </div>
+                        <div class="form-group">
+                            <label>Default Max Clip Length (seconds)</label>
+                            <input type="number" id="settings-clip-max" min="1" max="300" value="60" class="input-sm" onchange="saveSettings()">
+                        </div>
+                    </div>
+                    <div class="form-group" style="margin-top:12px">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="settings-show-clips" onchange="saveSettings()">
+                            Show Clips tab
+                        </label>
+                        <p class="hint">Show a tab to browse and play clips created by the AI.</p>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <!-- Toast notification -->
+    <div id="toast" class="toast"></div>
+
+    <script src="/static/app.js"></script>
+</body>
+</html>
