@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>UClip</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect x='1' y='1' width='30' height='30' rx='7' fill='%230a1118' stroke='%2300d4ff' stroke-width='1'/><polygon points='13,10 13,22 23,16' fill='%2300d4ff'/></svg>">
-    <link rel="stylesheet" href="/static/style.css">
+    <link rel="stylesheet" href="/static/style.css?v=10">
 </head>
 <body>
     <div class="app">
@@ -21,6 +21,7 @@
                 <button class="tab active" data-tab="channels">Channels</button>
                 <button class="tab" data-tab="download">Download</button>
                 <button class="tab" data-tab="queue">Queue</button>
+                <button class="tab" data-tab="ai-queue" id="ai-queue-tab" style="display:none">AI Queue</button>
                 <button class="tab" data-tab="clips" id="clips-tab" style="display:none">Clips</button>
                 <button class="tab" data-tab="settings">Settings</button>
             </nav>
@@ -94,6 +95,18 @@
                                     <input type="number" id="download-clip-max" min="1" max="300" value="60" class="input-sm">
                                 </div>
                             </div>
+                            <div class="form-group">
+                                <label>Custom Instructions for Claude</label>
+                                <input type="text" id="download-clip-instructions" placeholder="e.g. Find moments where they talk about being evil" class="input-full">
+                                <p class="hint">Optional. Claude will prioritize these instructions alongside its normal clip selection criteria.</p>
+                            </div>
+                            <div class="form-group">
+                                <label class="checkbox-label">
+                                    <input type="checkbox" id="download-hey-claude">
+                                    Hey Claude mode
+                                </label>
+                                <p class="hint">When enabled, Claude listens for "Hey Claude" commands spoken in the video and creates clips based on what the speaker asks for. These clips bypass normal duration limits.</p>
+                            </div>
                         </div>
                     </div>
                     <div class="form-group">
@@ -103,9 +116,20 @@
                         </label>
                     </div>
                     <div id="download-preview" class="download-preview" style="display:none;"></div>
+                    <div id="direct-download-status" style="display:none">
+                        <div class="card" style="margin-top:12px">
+                            <div style="display:flex;align-items:center;gap:12px">
+                                <div class="spinner"></div>
+                                <div>
+                                    <div id="direct-download-text" style="font-size:14px">Downloading...</div>
+                                    <div class="hint" id="direct-download-hint">This may take a few minutes depending on video length. Do not close this tab.</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                     <div class="form-actions" style="display:flex;gap:10px;flex-wrap:wrap">
-                        <button class="btn btn-primary btn-lg" onclick="startDownload()">Download to server</button>
-                        <button class="btn btn-lg" onclick="directDownload()">Download to browser</button>
+                        <button class="btn btn-primary btn-lg" onclick="startDownload()" id="btn-download-server">Download to server</button>
+                        <button class="btn btn-lg" onclick="directDownload()" id="btn-download-browser">Download to browser</button>
                     </div>
                     <p class="hint" style="margin-top:8px">"Download to server" saves to your UClip library. "Download to browser" downloads directly to this device (single URL only).</p>
                 </div>
@@ -129,22 +153,26 @@
                         Select all
                     </label>
                     <span id="queue-selected-count" class="queue-selected-count"></span>
+                    <button class="btn btn-sm" onclick="saveSelectedVideos()">Save videos</button>
+                    <button class="btn btn-sm" onclick="saveSelectedTranscripts()">Save transcripts</button>
                     <button class="btn btn-sm btn-danger" onclick="deleteSelected()">Delete selected</button>
-                    <span style="flex:1"></span>
-                    <button class="btn btn-sm btn-danger" onclick="clearQueue()">Clear all</button>
                 </div>
                 <div class="queue-sort">
+                    <input type="text" id="queue-search" placeholder="Search by name..." class="input-sm" style="width:200px" oninput="loadQueue()">
                     <span>Sort by:</span>
                     <select id="queue-sort" class="select" onchange="loadQueue()">
+                        <option value="queue_position:ASC">Queue position</option>
                         <option value="created_at:DESC">Download date (newest)</option>
                         <option value="created_at:ASC">Download date (oldest)</option>
                         <option value="upload_date:DESC">Publish date (newest)</option>
                         <option value="upload_date:ASC">Publish date (oldest)</option>
                         <option value="title:ASC">Title (A-Z)</option>
+                        <option value="title:DESC">Title (Z-A)</option>
                         <option value="channel_name:ASC">Channel (A-Z)</option>
                         <option value="tags:ASC">Tag</option>
                     </select>
                 </div>
+                <div id="queue-delay-banner" class="queue-delay-banner" style="display:none"></div>
                 <div id="queue-list" class="queue-list">
                     <div class="empty-state">Loading...</div>
                 </div>
@@ -155,7 +183,16 @@
                 <div class="section-header">
                     <h2>Clips</h2>
                     <div class="queue-sort">
-                        <span>Sort by:</span>
+                        <input type="text" id="clips-search" placeholder="Search by name..." class="input-sm" style="width:200px" oninput="loadClips()">
+                        <select id="clips-channel-filter" class="select" onchange="loadClips()">
+                            <option value="">All channels</option>
+                        </select>
+                        <select id="clips-type-filter" class="select" onchange="loadClips()">
+                            <option value="">All clips</option>
+                            <option value="hey-claude">Hey Claude only</option>
+                            <option value="regular">Regular only</option>
+                        </select>
+                        <span>Sort:</span>
                         <select id="clips-sort" class="select" onchange="loadClips()">
                             <option value="created:DESC">Newest first</option>
                             <option value="created:ASC">Oldest first</option>
@@ -163,11 +200,123 @@
                             <option value="title:ASC">Title (A-Z)</option>
                             <option value="date:DESC">Video date (newest)</option>
                             <option value="size:DESC">Size (largest)</option>
+                            <option value="size:ASC">Size (smallest)</option>
                         </select>
                     </div>
                 </div>
+                <div class="queue-bulk-bar" id="clips-bulk-bar">
+                    <label class="checkbox-label" style="font-size:12px" title="Selects all clips in the current filtered view">
+                        <input type="checkbox" id="clips-select-all" onchange="toggleSelectAllClips()">
+                        Select all (current view)
+                    </label>
+                    <span id="clips-selected-count" class="queue-selected-count"></span>
+                    <button class="btn btn-sm" onclick="saveSelectedClips()">Save selected</button>
+                    <button class="btn btn-sm btn-danger" onclick="deleteSelectedClips()">Delete selected</button>
+                    <button class="btn btn-sm" onclick="repairClips()" id="repair-clips-btn" style="margin-left:auto">Repair clips</button>
+                </div>
                 <div id="clips-list" class="clips-grid">
                     <div class="empty-state">Loading clips...</div>
+                </div>
+
+                <div id="shares-container" style="display:none; margin-top:24px">
+                    <h3>Shared Links <span class="hint" id="shares-count"></span></h3>
+                    <div id="shares-list" class="queue-list"></div>
+                </div>
+            </section>
+
+            <!-- AI Queue Tab -->
+            <section id="tab-ai-queue" class="tab-content">
+                <div class="section-header">
+                    <h2>AI Clipping</h2>
+                    <div style="display:flex;gap:8px">
+                        <button class="btn btn-sm btn-primary" onclick="triggerAiScan()">Scan Now</button>
+                        <button class="btn btn-sm" onclick="clearAiLog()">Clear Log</button>
+                        <button class="btn btn-sm btn-danger" onclick="clearAiQueue()">Clear Queue</button>
+                    </div>
+                </div>
+
+                <div class="ai-status-grid">
+                    <div class="ai-status-card" title="Whether the AI clip scanner thread is actively running inside the container">
+                        <div class="ai-status-label">Scanner</div>
+                        <div class="ai-status-value" id="ai-status-running">--</div>
+                    </div>
+                    <div class="ai-status-card" title="How long ago the scanner last checked for tagged videos and processed clip instructions">
+                        <div class="ai-status-label">Last Scan</div>
+                        <div class="ai-status-value" id="ai-status-last-scan">--</div>
+                    </div>
+                    <div class="ai-status-card" title="Countdown until the scanner runs its next scan cycle automatically">
+                        <div class="ai-status-label">Next Scan</div>
+                        <div class="ai-status-value" id="ai-status-next-scan">--</div>
+                    </div>
+                    <div class="ai-status-card" title="How often the scanner checks for new tagged videos (set in Settings > Claude Integration)">
+                        <div class="ai-status-label">Interval</div>
+                        <div class="ai-status-value" id="ai-status-interval">--</div>
+                    </div>
+                    <div class="ai-status-card" title="Number of videos currently found in the downloads folder with a [CLIP] tag in their filename">
+                        <div class="ai-status-label">Tagged</div>
+                        <div class="ai-status-value" id="ai-status-tagged">0</div>
+                    </div>
+                    <div class="ai-status-card" title="Videos waiting in clip_queue.txt for Claude to analyze their transcripts and pick clip moments">
+                        <div class="ai-status-label">In Queue</div>
+                        <div class="ai-status-value" id="ai-status-queue">0</div>
+                    </div>
+                    <div class="ai-status-card" title="Clip instructions from Claude that are ready to be cut by FFmpeg but haven't been processed yet">
+                        <div class="ai-status-label">Pending Clips</div>
+                        <div class="ai-status-value" id="ai-status-pending">0</div>
+                    </div>
+                    <div class="ai-status-card" title="Number of videos that have been fully clipped (analyzed by Claude + cut by FFmpeg) since the container started">
+                        <div class="ai-status-label">Completed Today</div>
+                        <div class="ai-status-value" id="ai-status-completed">0</div>
+                    </div>
+                </div>
+
+                <div id="whisper-section" style="display:none; margin-top:20px">
+                    <h3>Whisper Transcription</h3>
+                    <div id="whisper-progress-container" class="whisper-progress-container" style="display:none">
+                        <div class="whisper-progress-header">
+                            <span class="whisper-progress-label">Transcribing</span>
+                            <span style="display:flex;align-items:center;gap:8px">
+                                <span class="whisper-progress-pct" id="whisper-progress-pct">0%</span>
+                                <button class="btn btn-small btn-danger" id="whisper-cancel-btn" style="display:none;padding:2px 8px;font-size:11px">Cancel</button>
+                            </span>
+                        </div>
+                        <div class="whisper-progress-filename" id="whisper-progress-file"></div>
+                        <div class="progress-bar" style="margin-top:6px">
+                            <div class="progress-fill whisper-fill" id="whisper-progress-bar" style="width:0%"></div>
+                        </div>
+                    </div>
+                    <div id="whisper-pending-container" style="display:none; margin-top:10px">
+                        <div class="whisper-list-label">Transcription Queue</div>
+                        <div id="whisper-pending-list" class="whisper-list"></div>
+                    </div>
+                    <div id="whisper-failed-container" style="display:none; margin-top:10px">
+                        <div class="whisper-list-label">Failed</div>
+                        <div id="whisper-failed-list" class="whisper-list"></div>
+                    </div>
+                    <div id="whisper-completed-container" style="display:none; margin-top:10px">
+                        <div class="whisper-list-label">Completed</div>
+                        <div id="whisper-completed-list" class="whisper-list"></div>
+                    </div>
+                </div>
+
+                <h3 style="margin-top:20px">Activity Log</h3>
+                <div class="ai-log-container" id="ai-log-container">
+                    <div class="empty-state">No activity yet</div>
+                </div>
+
+                <h3 style="margin-top:20px">Clip Queue</h3>
+                <div id="ai-queue-list" class="queue-list">
+                    <div class="empty-state">Queue is empty</div>
+                </div>
+
+                <div id="ai-completed-container" style="display:none; margin-top:20px">
+                    <h3>Completed <span class="hint">(already clipped — reclip to generate new clips)</span></h3>
+                    <div id="ai-completed-list" class="queue-list"></div>
+                </div>
+
+                <div id="ai-removed-container" style="display:none; margin-top:20px">
+                    <h3>Removed from AI</h3>
+                    <div id="ai-removed-list" class="queue-list"></div>
                 </div>
             </section>
 
@@ -180,6 +329,85 @@
                         <button class="btn btn-ghost" onclick="closeClipPlayer()">&times;</button>
                     </div>
                     <video id="clip-player-video" controls autoplay class="clip-player-video"></video>
+                </div>
+            </div>
+
+            <!-- Share Dialog Modal -->
+            <div id="share-dialog-modal" class="clip-player-modal" style="display:none">
+                <div class="clip-player-backdrop" onclick="closeShareDialog()"></div>
+                <div class="share-dialog-content">
+                    <div class="clip-player-header">
+                        <h3>Share Clip</h3>
+                        <button class="btn btn-ghost" onclick="closeShareDialog()">&times;</button>
+                    </div>
+                    <div class="share-dialog-body">
+                        <div class="share-dialog-clip-name" id="share-dialog-title"></div>
+                        <div id="share-dialog-form">
+                            <div class="form-group" style="margin-top:12px">
+                                <label>Link expires</label>
+                                <select id="share-dialog-expires" class="select">
+                                    <option value="1">1 day</option>
+                                    <option value="3">3 days</option>
+                                    <option value="7" selected>1 week</option>
+                                    <option value="14">2 weeks</option>
+                                    <option value="30">30 days</option>
+                                    <option value="90">90 days</option>
+                                    <option value="0">Never expires</option>
+                                </select>
+                            </div>
+                            <button class="btn" id="share-dialog-create-btn" onclick="confirmShare()" style="margin-top:12px;width:100%">Create share link</button>
+                        </div>
+                        <div id="share-dialog-result" style="display:none">
+                            <p style="color:var(--success);margin:12px 0 8px;font-size:13px">Share link created!</p>
+                            <div style="display:flex;gap:8px">
+                                <input type="text" id="share-dialog-url" class="input" readonly style="flex:1;font-size:12px" onclick="this.select()">
+                                <button class="btn" onclick="copyShareUrl()">Copy</button>
+                            </div>
+                            <p class="hint" style="margin-top:8px">Anyone with this link can watch this clip.</p>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Clip Adjuster Modal -->
+            <div id="clip-adjuster-modal" class="clip-adjuster-modal" style="display:none">
+                <div class="clip-player-backdrop" onclick="closeClipAdjuster()"></div>
+                <div class="clip-adjuster-content">
+                    <div class="clip-player-header">
+                        <h3 id="adjuster-title">Adjust Clip</h3>
+                        <button class="btn btn-ghost" onclick="closeClipAdjuster()">&times;</button>
+                    </div>
+                    <video id="adjuster-video" class="clip-player-video"></video>
+                    <div class="adjuster-controls">
+                        <div class="adjuster-timeline">
+                            <div class="adjuster-track" id="adjuster-track">
+                                <div class="adjuster-range" id="adjuster-range"></div>
+                                <div class="adjuster-handle adjuster-handle-start" id="adjuster-handle-start"></div>
+                                <div class="adjuster-handle adjuster-handle-end" id="adjuster-handle-end"></div>
+                                <div class="adjuster-playhead" id="adjuster-playhead"></div>
+                            </div>
+                        </div>
+                        <div class="adjuster-time-inputs">
+                            <div class="adjuster-time-group">
+                                <label>Start</label>
+                                <input type="number" id="adjuster-start" step="0.1" min="0" class="input-sm">
+                                <button class="btn btn-sm" onclick="adjusterSetStart()">Set to current</button>
+                            </div>
+                            <div class="adjuster-time-group">
+                                <label>End</label>
+                                <input type="number" id="adjuster-end" step="0.1" min="0" class="input-sm">
+                                <button class="btn btn-sm" onclick="adjusterSetEnd()">Set to current</button>
+                            </div>
+                            <div class="adjuster-time-group">
+                                <span id="adjuster-duration-label" class="adjuster-duration-label"></span>
+                            </div>
+                        </div>
+                        <div class="adjuster-actions">
+                            <button class="btn btn-sm" onclick="adjusterPreview()">Preview selection</button>
+                            <button class="btn btn-sm" onclick="adjusterPlayFull()">Play full video</button>
+                            <button class="btn" id="adjuster-save-btn" onclick="adjusterSave()">Save adjusted clip</button>
+                        </div>
+                    </div>
                 </div>
             </div>
 
@@ -234,6 +462,28 @@
                     </div>
                 </div>
 
+                <h3 class="settings-section-title">YouTube Authentication</h3>
+                <div class="card">
+                    <div class="form-group">
+                        <label>YouTube Cookies</label>
+                        <div id="cookies-status" style="margin-bottom:8px"></div>
+                        <div style="display:flex;gap:8px;align-items:center">
+                            <input type="file" id="cookies-file-input" accept=".txt" style="display:none" onchange="uploadCookieFile(this)">
+                            <button class="btn btn-sm" onclick="document.getElementById('cookies-file-input').click()" title="1. Install 'Get cookies.txt LOCALLY' Chrome extension&#10;2. Go to youtube.com (logged in)&#10;3. Click extension → Export&#10;4. Upload the file here">Upload cookies.txt</button>
+                            <button class="btn btn-sm btn-danger" id="cookies-remove-btn" onclick="removeCookies()" style="display:none">Remove cookies</button>
+                        </div>
+                        <p class="hint">
+                            If downloads fail with "Sign in to confirm you're not a bot" or cookie errors, upload your YouTube cookies.<br><br>
+                            <strong>How to get cookies:</strong><br>
+                            1. Install <a href="https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc" target="_blank" style="color:var(--primary)">Get cookies.txt LOCALLY</a> Chrome extension<br>
+                            2. Go to <a href="https://youtube.com" target="_blank" style="color:var(--primary)">youtube.com</a> while logged in<br>
+                            3. Click the extension → Export<br>
+                            4. Upload the file here<br><br>
+                            Cookies expire after a few weeks — re-upload if errors return.
+                        </p>
+                    </div>
+                </div>
+
                 <h3 class="settings-section-title">Speed &amp; Throttle Workarounds</h3>
                 <div class="card">
                     <div class="form-group">
@@ -268,7 +518,7 @@
                             <input type="checkbox" id="settings-ai-clipping" onchange="toggleAiClipping(); saveSettings()">
                             Enable AI Clipping
                         </label>
-                        <p class="hint">Adds AI clipping controls to channels and downloads. Will not work without the backend Claude integration running.</p>
+                        <p class="hint">Adds AI clipping controls to channels and downloads. Requires a Claude Code scheduled task to analyze videos. <a href="https://github.com/simpdaddyjums/uclip" target="_blank" style="color:var(--primary)">Setup guide on GitHub</a></p>
                     </div>
                     <div id="ai-clipping-defaults" style="display:none">
                         <div class="form-group">
@@ -283,6 +533,33 @@
                             <label>Default Max Clip Length (seconds)</label>
                             <input type="number" id="settings-clip-max" min="1" max="300" value="60" class="input-sm" onchange="saveSettings()">
                         </div>
+                        <div class="form-group">
+                            <label>Clip End Buffer (seconds)</label>
+                            <input type="number" id="settings-clip-buffer" min="0" max="10" value="2" step="0.5" class="input-sm" onchange="saveSettings()">
+                            <p class="hint">Extra seconds added after the end timestamp so clips don't cut before the punchline.</p>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label>Scanner Interval (minutes)</label>
+                        <input type="number" id="settings-scanner-interval" min="1" max="60" value="5" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">How often the scanner checks for new tagged videos inside the container.</p>
+                    </div>
+                    <div class="form-group">
+                        <label>FFmpeg Threads</label>
+                        <input type="number" id="settings-ffmpeg-threads" min="0" max="16" value="1" class="input-sm" onchange="saveSettings()">
+                        <p class="hint">CPU threads for audio analysis. 1 = minimal impact, 0 = all cores.</p>
+                    </div>
+                    <div class="form-group" style="margin-top:12px">
+                        <label class="checkbox-label">
+                            <input type="checkbox" id="settings-whisper-only" onchange="saveSettings()">
+                            Always use Whisper for transcripts
+                        </label>
+                        <p class="hint">Skip downloading transcripts from YouTube and generate them locally with Whisper instead. Avoids YouTube rate limiting (HTTP 420 errors) but uses more CPU and takes longer. Only applies to AI-clipped videos.</p>
+                    </div>
+                    <div class="form-group" style="margin-top:12px">
+                        <label>Whisper priority threshold (minutes)</label>
+                        <input type="number" id="settings-whisper-threshold" class="input" min="1" max="9999" onchange="saveSettings()">
+                        <p class="hint">Videos longer than this are pushed to the end of the Whisper transcription queue. Shorter videos get transcribed first. Default: 120 min.</p>
                     </div>
                     <div class="form-group" style="margin-top:12px">
                         <label class="checkbox-label">
@@ -299,6 +576,6 @@
     <!-- Toast notification -->
     <div id="toast" class="toast"></div>
 
-    <script src="/static/app.js"></script>
+    <script src="/static/app.js?v=10"></script>
 </body>
 </html>

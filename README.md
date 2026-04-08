@@ -14,46 +14,37 @@ Self-hosted YouTube video downloader with a web GUI, automatic channel monitorin
 - Include livestreams/streams from channels
 - Schedule channel checks (interval or specific time/frequency)
 - Download queue with progress, retry, priority, sort, bulk actions
+- Rate limit delay indicator in queue view
 - Speed/throttle controls to avoid YouTube rate limiting
+- Per-channel scan intervals (hourly, daily, weekly, etc.)
+- Date filters: download videos after, before, or between specific dates
 - Dark cyberpunk-themed UI
 - Optional: AI-powered auto-clipping via Claude integration
+- Whisper transcription with progress tracking, queue management, and retry
+- Hey Claude mode: in-video voice commands to trigger clips
+- Clip adjuster: fine-tune clip start/end times with video player and timeline sliders
+- YouTube cookie authentication for age-restricted or bot-blocked videos
+- Share clips via expiring public links
+- Reclip: re-run AI clipping on completed downloads
+- Filter clips by channel or Hey Claude status
 
 ## Quick Start
 
-### 1. Using Docker Hub (easiest)
+### 1. Clone the repo
 ```bash
-mkdir uclip && cd uclip
-```
-
-Create a `docker-compose.yml`:
-```yaml
-services:
-  uclip:
-    image: jimjamjum/uclip:latest
-    ports:
-      - "5050:5000"
-    volumes:
-      - ./data:/app/data
-      - /path/to/your/downloads:/downloads
-    environment:
-      - DOWNLOAD_DIR=/downloads
-      - DATABASE_PATH=/app/data/uclip.db
-      - SECRET_KEY=change-me-to-something-random
-    restart: unless-stopped
-```
-
-### Or build from source
-```bash
-git clone https://github.com/simpdaddyjums/uclip.git
+git clone https://github.com/YOUR_USERNAME/uclip.git
 cd uclip
 ```
 
 ### 2. Configure
+```bash
+cp docker-compose.example.yml docker-compose.yml
+```
 
 Edit `docker-compose.yml` and set:
 - **Port**: Change `5050:5000` if needed
 - **Download path**: Change `/path/to/your/downloads` to where you want videos saved
-- **Secret key**: Not currently used, reserved for future user authentication. Set to any random string.
+- **Secret key**: Change to a random string
 
 ### 3. Build and run
 ```bash
@@ -74,7 +65,8 @@ All configuration is done through the web GUI under the Settings tab.
 |----------|---------|-------------|
 | `DOWNLOAD_DIR` | `/downloads` | Video download directory inside the container |
 | `DATABASE_PATH` | `/app/data/uclip.db` | SQLite database path |
-| `SECRET_KEY` | `change-me-in-production` | Not currently used. Reserved for future authentication. |
+| `SECRET_KEY` | `change-me-in-production` | Flask secret key |
+| `TZ` | `America/Los_Angeles` | Container timezone |
 
 ### Volume Mounts
 
@@ -99,9 +91,13 @@ All configuration is done through the web GUI under the Settings tab.
 downloads/
   ChannelName/
     2024-01-15_Video Title.mp4
-    2024-01-15_Video Title.en.vtt      # Transcript
-    clips/                              # AI-generated clips
-      2024-01-15_Video Title_clip1_Funny Moment.mp4
+    2024-01-15_Video Title.en.vtt          # YouTube transcript
+    2024-01-15_Video Title.whisper.vtt     # Whisper transcript (if no YouTube one)
+    2024-01-15_Video Title.transcript.txt  # Compact transcript for Claude
+    2024-01-15_Video Title.analysis.txt    # Audio analysis for Claude
+    clips/                                 # AI-generated clips
+      2024-01-15_Video Title_clip1_Funny_Moment.mp4
+      [HC] 2024-01-15_Video Title_clip2_Hey_Claude_Clip.mp4  # Hey Claude clip
 ```
 
 ## Settings
@@ -118,157 +114,84 @@ YouTube throttles bulk downloads. These settings help:
 - **Randomize sleep**: Varies sleep duration for natural patterns
 
 ### Auto-Delete
-Per-channel setting to automatically delete video files after N days (based on download date, not publish date). Options: 7, 14, 30, 60, 90, 180, 365 days.
+Per-channel setting to automatically delete video files after N days (based on download date, not publish date). Options: 7, 14, 30, 60, 90, 180, 365 days. Only deletes source video files — clips are never auto-deleted.
+
+### Per-Channel Scan Interval
+Each channel can have its own scan frequency (1h, 3h, 6h, 12h, daily, every 2 days, weekly) or use the global interval from Settings. Channels are skipped during background checks if they were scanned more recently than their configured interval.
+
+### Date Filters
+Per-channel date filtering controls which videos get downloaded:
+- **Download all after date**: Only videos uploaded after the specified date
+- **Download all before date**: Only videos uploaded before the specified date
+- **Download between dates**: Only videos uploaded within the date range
+
+When a date filter is active, scans fetch full metadata per video (slower than normal scans) but show a live progress bar. Videos with unknown upload dates are skipped when filtering is active.
+
+### Rate Limit Delay
+When "Sleep Between Downloads" is configured in Settings, the queue tab shows a banner indicating the delay. During an active delay, it shows the countdown (e.g. "Waiting 30s (rate limit delay)"). When not actively waiting, it shows the configured delay so you know what to expect.
+
+### YouTube Authentication
+Upload YouTube cookies in Settings > YouTube Authentication to bypass "Sign in to confirm you're not a bot" errors. The cookies file (Netscape format) is used by yt-dlp for all downloads. Upload a new file to replace existing cookies, or delete them to revert to unauthenticated downloads.
 
 ## AI Clipping (Optional)
 
-UClip can integrate with Claude (Anthropic's AI) to automatically identify funny/entertaining moments in videos and create clips. This is entirely optional — UClip works as a full video downloader without it.
-
-### How the Three Components Connect
-
-```
-┌─────────────────────────────────────────────────────────┐
-│  UClip Docker Container (web GUI)                       │
-│  - You tag a video with [CLIP] in the GUI               │
-│  - The tag gets added to the actual filename on disk     │
-│  - e.g. "My Video.mp4" → "My Video [CLIP-3-15-60].mp4" │
-└──────────────────────┬──────────────────────────────────┘
-                       │ Videos saved to shared download directory
-                       ▼
-┌─────────────────────────────────────────────────────────┐
-│  Python Scanner Script (runs on your host machine)      │
-│  - Scans the download directory for files with [CLIP]   │
-│  - Generates audio analysis (.analysis.txt) via FFmpeg  │
-│  - Converts transcript (.vtt → .transcript.txt)         │
-│  - Adds video to clip_queue.txt for Claude              │
-│  - After Claude analyzes: cuts clips with FFmpeg         │
-│  - Removes [CLIP] tag from filename when done           │
-└──────────┬──────────────────────────────┬───────────────┘
-           │ Writes clip_queue.txt        │ Reads clip_instructions.json
-           ▼                              ▲
-┌─────────────────────────────────────────────────────────┐
-│  Claude Scheduled Task (runs every ~10 minutes)         │
-│  - Reads clip_queue.txt to find videos to analyze       │
-│  - Reads .transcript.txt (primary: finds funny moments) │
-│  - Reads .analysis.txt (secondary: audio peaks/silence) │
-│  - Writes clip timestamps to clip_instructions.json     │
-└─────────────────────────────────────────────────────────┘
-```
-
-**Key concept:** The three components communicate through the filesystem. UClip tags files, the scanner reads those tagged files and writes queue files, Claude reads the queue and writes instructions, the scanner reads instructions and cuts clips. No direct API calls between them.
+UClip can integrate with Claude (Anthropic's AI) to automatically identify funny/entertaining moments in videos and create clips.
 
 ### Requirements
-- **UClip** running in Docker (this project)
-- **Claude Code CLI** installed on the host machine (https://claude.ai/code)
-- **Python 3** on the host machine
-- **FFmpeg** on the host machine (`brew install ffmpeg` / `sudo apt install ffmpeg`)
-- The download directory must be accessible from both Docker and the host
+- Claude Code CLI installed on the host (for the scheduled task that analyzes videos)
 
-### Setup Step by Step
+### Setup
+1. Enable AI Clipping in Settings > Claude Integration
+2. Create a Claude scheduled task that reads the clip queue and writes clip instructions (the scanner runs inside the container automatically)
 
-#### 1. Enable AI Clipping in UClip
-Open the UClip web GUI, go to **Settings > Claude Integration**, and check **"Enable AI Clipping"**. Set your default clip count, min/max seconds. Optionally check **"Show Clips tab"** to browse generated clips.
-
-#### 2. Install the Scanner Script
-The scanner runs on your host machine (not inside Docker) because it needs access to FFmpeg and the filesystem.
-
-```bash
-cd scripts/uclipclaude_integration
-./install.sh
-```
-
-The installer will:
-- Check for ffmpeg, ffprobe, python3
-- Create a Python virtual environment
-- Walk you through configuration (scan directory, intervals, etc.)
-- Create required files
-
-**Important:** Set the scan directory to the same path you mounted as the download volume in `docker-compose.yml`.
-
-#### 3. Start the Scanner
-```bash
-# Foreground (live dashboard showing status)
-./start.sh
-
-# Background (silent, logs to file)
-./start.sh -b
-
-# Stop
-./stop.sh
-```
-
-The scanner runs continuously, checking for new tagged videos every few minutes.
-
-#### 4. Create the Claude Scheduled Task
-In Claude Code, create a scheduled task that reads the clip queue and writes clip instructions. Full setup instructions and the exact prompt to use are in:
-
-```
-scripts/uclipclaude_integration/CLAUDE_TASK_SETUP.md
-```
-
-This includes:
-- The Claude permissions needed (`~/.claude/settings.json`)
-- The full prompt to use for the scheduled task
-- How to test it
-
-#### 5. Set Up Channels or Tag Videos
-Two ways to tag videos for clipping:
-
-**Per channel (automatic):** On the Channels tab, check **"AI Clip"** on a channel. Set clips count, min/max seconds. All new downloads from that channel will be auto-tagged.
-
-**Per video (manual):** On the Download tab, check **"AI Clip this video"** before downloading. Or click **"+ tag"** on any video in the Queue tab and type `CLIP`.
-
-#### 6. Watch It Work
-1. A tagged video appears in the download directory with `[CLIP-3-15-60]` in its filename
-2. The scanner detects it, generates audio analysis and a compact transcript
-3. The scanner adds it to `clip_queue.txt`
-4. Claude's scheduled task reads the queue, analyzes the transcript for funny moments
-5. Claude writes clip timestamps to `clip_instructions.json`
-6. The scanner reads the instructions and cuts clips with FFmpeg (lossless, instant)
-7. Clips are saved to `ChannelName/clips/` and the `[CLIP]` tag is removed from the original
-8. Clips appear in the Clips tab in the UClip GUI
+### How It Works
+1. Tag videos with `[CLIP]` (manually or via channel auto-clip setting)
+2. Scanner generates audio analysis + compact transcript
+3. If no YouTube transcript exists, Whisper generates one locally (base model, CPU)
+4. Claude reads the transcript, identifies best moments
+5. Scanner cuts clips with FFmpeg (re-encoded for frame-accurate cuts)
+6. Clips appear in the Clips tab
 
 ### Tag Format
-When AI Clipping is enabled in UClip settings, tags encode clip parameters:
-- `[CLIP]` — uses fallback defaults from the scanner's `config.py`
-- `[CLIP-3-15-60]` — 3 clips, 15 second minimum, 60 second maximum
-- `[CLIP-5-5-30]` — 5 clips, 5 second minimum, 30 second maximum
-- Format: `[CLIP-{count}-{min_seconds}-{max_seconds}]`
+When AI Clipping is enabled, tags encode clip parameters:
+- `[CLIP-3-15-60]` = 3 clips, 15s min, 60s max
+- Parameters are set per-channel or per-download in the GUI
 
-### File Communication
+### Whisper Transcription
+When a video has no YouTube transcript available, UClip uses faster-whisper (base model, CPU, int8) to generate one locally. Features:
+- Progress bar showing transcription progress with estimated completion
+- Transcription queue with reordering (move to top)
+- Cancel active transcriptions
+- Failed transcriptions with error categories and retry
+- Remove videos from AI processing (persists across container restarts)
+- Configurable priority threshold: videos longer than X minutes are pushed to the end of the transcription queue
+- Whisper model is loaded once and cached in memory
 
-| File | Created By | Read By | Purpose |
-|------|-----------|---------|---------|
-| `[CLIP-X-Y-Z]` in filename | UClip | Scanner | Signals a video needs clipping |
-| `.analysis.txt` | Scanner (FFmpeg) | Claude | Audio peaks and silence periods |
-| `.transcript.txt` | Scanner | Claude | Compact dialogue with timestamps |
-| `clip_queue.txt` | Scanner | Claude | List of videos waiting for analysis |
-| `clip_instructions.json` | Claude | Scanner | Timestamps and titles for clips |
+### Hey Claude Mode
+When enabled per-video or per-channel, Claude listens for "Hey Claude" voice commands spoken in the video transcript. This lets content creators or viewers direct Claude to clip specific moments in real time.
 
-### Scanner Live Dashboard
-When running in foreground mode, the scanner shows a live status display:
-```
-=====================================================
-  UClip-Claude Integration Scanner
-=====================================================
-  Status:           RUNNING
-  Scan directory:   /path/to/downloads
-  Watch tags:       CLIP
-  Scan interval:    5 min
--------------------------------------------------------
-  Tagged videos found:     2
-  In clip queue:           1
-  Pending instructions:    0
--------------------------------------------------------
-  Last scan:        16:45:23
-  Next scan in:     3m 12s
--------------------------------------------------------
-  Clip settings:    Uses UClip portal settings
-                    per video when available.
-  Fallback:         3 clips, 30-90s
-                    (used for plain [CLIP] tags)
-=====================================================
-```
+How it works:
+- Speaker says "Hey Claude, clip that" → Claude grabs ~60 seconds before the command
+- Speaker says "Hey Claude, grab the last 2 minutes" → Claude uses the specified duration
+- Hey Claude clips bypass normal duration limits (capped at 5 minutes unless explicitly asked for more)
+- Hey Claude clips are extra — they don't count against the normal clip count
+- Clips triggered by Hey Claude are tagged with a purple "Hey Claude" badge in the Clips tab
+- Detection is lenient with transcription errors ("hey Cloud", "a Claude", etc.)
+
+Enable it via:
+- Per-video: Check "Hey Claude mode" in the download form under AI Clip options
+- Per-channel: Check "Hey Claude mode" in channel settings under AI Clip options
+
+### Clip Adjuster
+Fine-tune any clip's start and end times after it's been cut:
+1. Click **Adjust** on any clip card in the Clips tab
+2. The full source video loads in a player with a timeline
+3. Drag the cyan handles or use the number inputs to set exact start/end times
+4. Click **Preview selection** to play just the selected range
+5. Click **Save adjusted clip** to re-cut — the modal closes immediately and the clip shows "Processing..." until done
+
+### Clip End Buffer
+A configurable buffer (default 2 seconds) is added after each clip's end timestamp so clips don't cut before the punchline. Adjustable in Settings under "Clip End Buffer."
 
 ## API
 
@@ -294,21 +217,73 @@ UClip exposes a REST API. All endpoints return JSON.
 - `POST /api/downloads/clear` - Bulk delete `{"status": "completed"}`
 
 ### Clips
-- `GET /api/clips` - List clips (supports `?sort=`, `?order=`)
-- `GET /api/clips/play?path=...` - Stream clip
+- `GET /api/clips` - List clips (supports `?sort=`, `?order=`, `?search=`)
+- `GET /api/clips/play?path=...` - Stream clip (supports range requests)
 - `GET /api/clips/thumbnail?path=...` - Get clip thumbnail
+- `GET /api/clips/source?path=...` - Stream source video for a clip (for adjuster)
+- `GET /api/clips/source-info?path=...` - Get source video info (path, duration)
+- `POST /api/clips/recut` - Re-cut clip with new times `{"clip_path": "...", "start": 10, "end": 45}`
+- `POST /api/clips/repair` - Fix all clips missing faststart (moov atom)
 - `POST /api/clips/delete` - Delete clip `{"path": "..."}`
+
+### Sharing
+- `POST /api/clips/share` - Create a share link for a clip `{"clip_path": "...", "expires_hours": 48}`
+- `GET /api/clips/shares` - List all active share links
+- `DELETE /api/clips/shares/:id` - Revoke a share link
+
+### Cookies
+- `POST /api/settings/cookies` - Upload YouTube cookies file (multipart form)
+- `DELETE /api/settings/cookies` - Delete stored cookies
+
+### Reclip
+- `POST /api/downloads/:id/reclip` - Re-run AI clipping on a completed download
+
+### AI Queue
+- `GET /api/ai/status` - Scanner state, Whisper progress, pending/failed lists
+- `GET /api/ai/log` - Activity log
+- `POST /api/ai/scan` - Trigger AI scan
+- `POST /api/ai/whisper-cancel` - Cancel active Whisper transcription
+- `POST /api/ai/whisper/move-top` - Move video to top of Whisper queue
+- `POST /api/ai/queue/remove` - Remove video from AI processing
+- `POST /api/ai/queue/readd` - Re-add removed video
+- `POST /api/ai/queue/move-top` - Move video to top of AI clip queue
+- `GET /api/ai/removed` - List videos removed from AI processing
 
 ### Settings
 - `GET /api/settings` - Get all settings
 - `PUT /api/settings` - Update settings
 
+### Channel Scanning
+- `POST /api/channels/:id/check` - Scan channel (async with progress when date filter active)
+- `GET /api/channels/:id/scan-progress` - Poll scan progress
+
+### Channel Settings Reference
+
+Each channel has independent settings saved via the **Save** button:
+
+| Setting | Description |
+|---------|-------------|
+| Auto-download new | Queue new uploads automatically (first scan seeds existing videos as skipped, then downloads only new uploads going forward) |
+| Download all videos | Queue entire backlog |
+| Include streams | Also scan the /streams tab |
+| Quality | Per-channel quality override |
+| Scan every | Per-channel check interval (or use global) |
+| Auto-delete | Delete videos after N days (videos only, not clips) |
+| Auto-tag | Tags applied to all downloads from this channel |
+| Date filter | Only download videos after/before/between dates |
+| AI Clip | Enable AI-powered clip generation |
+| Hey Claude mode | Listen for "Hey Claude" voice commands in videos |
+
 ## Tech Stack
 
-- **Backend**: Python 3.12, Flask, yt-dlp, FFmpeg
+- **Backend**: Python 3.12, Flask, yt-dlp, FFmpeg, faster-whisper, Node.js
 - **Database**: SQLite (WAL mode)
 - **Frontend**: Vanilla HTML/CSS/JS
 - **Container**: Docker with docker-compose
+
+## Disclaimer
+
+This tool uses [yt-dlp](https://github.com/yt-dlp/yt-dlp) to download videos from YouTube and is not officially supported or endorsed by YouTube. Use at your own risk.
 
 ## License
 

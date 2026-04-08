@@ -1,3 +1,0 @@
-# UClip-Claude Integration
-# FFmpeg must be installed separately (brew install ffmpeg)
-# No Python packages required - uses only stdlib + subprocess calls to ffmpeg

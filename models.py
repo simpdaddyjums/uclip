@@ -61,6 +61,16 @@ def init_db():
 
         CREATE UNIQUE INDEX IF NOT EXISTS idx_downloads_video_id
             ON downloads(video_id);
+
+        CREATE TABLE IF NOT EXISTS shares (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            token TEXT NOT NULL UNIQUE,
+            clip_path TEXT NOT NULL,
+            title TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now')),
+            expires_at TEXT DEFAULT '',
+            views INTEGER DEFAULT 0
+        );
     """)
 
     # Migrate: add columns if they don't exist (safe for existing DBs)
@@ -74,6 +84,16 @@ def init_db():
         ("channels", "clip_count", "INTEGER DEFAULT 0"),
         ("channels", "clip_min_sec", "INTEGER DEFAULT 0"),
         ("channels", "clip_max_sec", "INTEGER DEFAULT 0"),
+        ("channels", "clip_instructions", "TEXT DEFAULT ''"),
+        ("downloads", "clip_instructions", "TEXT DEFAULT ''"),
+        ("downloads", "transcript_source", "TEXT DEFAULT ''"),
+        ("channels", "hey_claude", "INTEGER DEFAULT 0"),
+        ("channels", "check_interval_hours", "REAL DEFAULT 0"),
+        ("channels", "latest_count", "INTEGER DEFAULT 0"),
+        ("channels", "date_filter", "TEXT DEFAULT ''"),
+        ("channels", "date_from", "TEXT DEFAULT ''"),
+        ("channels", "date_to", "TEXT DEFAULT ''"),
+        ("downloads", "hey_claude", "INTEGER DEFAULT 0"),
     ]
     for table, col, col_type in migrations:
         try:
@@ -94,9 +114,16 @@ def init_db():
         'sleep_randomize': '0',
         'show_clips': '0',
         'ai_clipping_enabled': '0',
+        'scanner_interval_min': '5',
+        'ffmpeg_threads': '1',
+        'peak_threshold_db': '-10.0',
+        'download_timeout_min': '120',
+        'whisper_only': '0',
         'default_clip_count': '3',
         'default_clip_min': '15',
         'default_clip_max': '60',
+        'whisper_priority_threshold': '120',
+        'clip_end_buffer': '2',
     }
     for key, value in defaults.items():
         conn.execute(
@@ -161,7 +188,9 @@ def update_channel(channel_db_id, **kwargs):
     allowed = {'name', 'thumbnail', 'channel_id', 'video_count', 'quality',
                'auto_download_new', 'download_backlog', 'include_streams',
                'auto_delete_days', 'auto_tags', 'auto_clip', 'clip_count',
-               'clip_min_sec', 'clip_max_sec', 'last_checked', 'url'}
+               'clip_min_sec', 'clip_max_sec', 'clip_instructions', 'last_checked', 'url',
+               'hey_claude', 'date_filter', 'date_from', 'date_to',
+               'check_interval_hours', 'latest_count'}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return
@@ -181,20 +210,21 @@ def delete_channel(channel_db_id):
 
 
 def add_download(video_id, title, url, channel_name='', channel_id=None,
-                 quality='best', upload_date='', priority=0, tags=''):
+                 quality='best', upload_date='', priority=0, tags='',
+                 hey_claude=0):
     conn = get_db()
     # Check if already exists
     existing = conn.execute(
         "SELECT id, status FROM downloads WHERE video_id = ?", (video_id,)
     ).fetchone()
     if existing:
-        if existing['status'] in ('completed',):
+        if existing['status'] in ('completed', 'skipped'):
             conn.close()
             return existing['id']
         # Re-queue if failed or cancelled
         conn.execute(
-            "UPDATE downloads SET status='queued', progress=0, error='', priority=? WHERE id=?",
-            (priority, existing['id'])
+            "UPDATE downloads SET status='queued', progress=0, error='', priority=?, hey_claude=? WHERE id=?",
+            (priority, hey_claude, existing['id'])
         )
         conn.commit()
         conn.close()
@@ -202,9 +232,9 @@ def add_download(video_id, title, url, channel_name='', channel_id=None,
 
     cursor = conn.execute(
         """INSERT INTO downloads
-           (video_id, title, url, channel_name, channel_id, quality, upload_date, priority, tags)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (video_id, title, url, channel_name, channel_id, quality, upload_date, priority, tags)
+           (video_id, title, url, channel_name, channel_id, quality, upload_date, priority, tags, hey_claude)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        (video_id, title, url, channel_name, channel_id, quality, upload_date, priority, tags, hey_claude)
     )
     download_id = cursor.lastrowid
     conn.commit()
@@ -212,8 +242,30 @@ def add_download(video_id, title, url, channel_name='', channel_id=None,
     return download_id
 
 
+def skip_download(video_id, title, url, channel_name='', channel_id=None):
+    """Record a video as 'skipped' — known to the DB but not downloaded.
+    Used for 'Only new uploads' to seed existing videos on first scan."""
+    conn = get_db()
+    existing = conn.execute(
+        "SELECT id FROM downloads WHERE video_id = ?", (video_id,)
+    ).fetchone()
+    if existing:
+        conn.close()
+        return existing['id']
+    cursor = conn.execute(
+        """INSERT INTO downloads
+           (video_id, title, url, channel_name, channel_id, status)
+           VALUES (?, ?, ?, ?, ?, 'skipped')""",
+        (video_id, title, url, channel_name, channel_id)
+    )
+    dl_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return dl_id
+
+
 def get_downloads(status=None, channel_id=None, limit=100, offset=0,
-                   sort='created_at', order='DESC', tag=None):
+                   sort='created_at', order='DESC', tag=None, search=None):
     conn = get_db()
     query = "SELECT * FROM downloads"
     params = []
@@ -221,21 +273,31 @@ def get_downloads(status=None, channel_id=None, limit=100, offset=0,
     if status:
         conditions.append("status = ?")
         params.append(status)
+    else:
+        # Exclude skipped from default view
+        conditions.append("status != 'skipped'")
     if channel_id is not None:
         conditions.append("channel_id = ?")
         params.append(channel_id)
     if tag:
         conditions.append("tags LIKE ?")
         params.append(f"%{tag}%")
+    if search:
+        conditions.append("(title LIKE ? OR channel_name LIKE ?)")
+        params.append(f"%{search}%")
+        params.append(f"%{search}%")
     if conditions:
         query += " WHERE " + " AND ".join(conditions)
     # Validate sort column to prevent injection
-    allowed_sorts = {'created_at', 'completed_at', 'upload_date', 'title', 'channel_name', 'tags'}
-    if sort not in allowed_sorts:
-        sort = 'created_at'
+    allowed_sorts = {'id', 'created_at', 'completed_at', 'upload_date', 'title', 'channel_name', 'tags'}
     if order not in ('ASC', 'DESC'):
         order = 'DESC'
-    query += f" ORDER BY {sort} {order} LIMIT ? OFFSET ?"
+    if sort == 'queue_position':
+        query += " ORDER BY priority DESC, created_at ASC LIMIT ? OFFSET ?"
+    else:
+        if sort not in allowed_sorts:
+            sort = 'created_at'
+        query += f" ORDER BY {sort} {order} LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     rows = conn.execute(query, params).fetchall()
     conn.close()
@@ -252,7 +314,7 @@ def get_download(download_id):
 def update_download(download_id, **kwargs):
     allowed = {'status', 'progress', 'progress_text', 'file_path', 'transcript_path',
                'has_transcript', 'error', 'completed_at', 'title', 'channel_name',
-               'quality', 'priority', 'tags'}
+               'quality', 'priority', 'tags', 'clip_instructions', 'transcript_source'}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
     if not fields:
         return

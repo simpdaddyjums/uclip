@@ -1,13 +1,8 @@
 data/
-downloads/
 __pycache__/
 *.pyc
+*.db
+cookies.txt
+docker-compose.yml
 .DS_Store
-venv/
-*.pid
-logs/
-clip_queue.txt
-clip_instructions.json
-*.analysis.txt
-*.transcript.txt
-*.thumb.jpg
+.claude/

@@ -1,0 +1,94 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} — UClip</title>
+
+    <!-- Discord / Social embed as playable video -->
+    <meta property="og:title" content="{{ title }}">
+    <meta property="og:type" content="video.other">
+    <meta property="og:video" content="{{ base_url }}/share/{{ token }}/video">
+    <meta property="og:video:url" content="{{ base_url }}/share/{{ token }}/video">
+    <meta property="og:video:secure_url" content="{{ base_url }}/share/{{ token }}/video">
+    <meta property="og:video:type" content="video/mp4">
+    <meta property="og:video:width" content="1920">
+    <meta property="og:video:height" content="1080">
+    <meta property="og:site_name" content="UClip">
+    <meta property="og:description" content="Shared via UClip">
+
+    <!-- Twitter/X player card -->
+    <meta name="twitter:card" content="player">
+    <meta name="twitter:title" content="{{ title }}">
+    <meta name="twitter:player" content="{{ base_url }}/share/{{ token }}">
+    <meta name="twitter:player:width" content="1920">
+    <meta name="twitter:player:height" content="1080">
+    <meta name="twitter:player:stream" content="{{ base_url }}/share/{{ token }}/video">
+    <meta name="twitter:player:stream:content_type" content="video/mp4">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'SF Mono', 'Fira Code', 'Cascadia Code', monospace;
+            background: #050a0e;
+            color: #c8dce8;
+            min-height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+        }
+        .share-container {
+            max-width: 800px;
+            width: 100%;
+            background: #0a1118;
+            border: 1px solid #1a2a38;
+            border-radius: 8px;
+            overflow: hidden;
+        }
+        video {
+            width: 100%;
+            display: block;
+            max-height: 70vh;
+            background: #000;
+        }
+        .share-info {
+            padding: 16px 20px;
+            border-top: 1px solid #1a2a38;
+        }
+        .share-title {
+            font-size: 16px;
+            font-weight: 500;
+            margin-bottom: 6px;
+        }
+        .share-meta {
+            font-size: 12px;
+            color: #5a8a9a;
+        }
+        .share-branding {
+            margin-top: 20px;
+            font-size: 11px;
+            color: #2e4a58;
+        }
+        .share-branding a {
+            color: #00d4ff;
+            text-decoration: none;
+        }
+    </style>
+</head>
+<body>
+    <div class="share-container">
+        <video controls autoplay>
+            <source src="/share/{{ token }}/video" type="video/mp4">
+            Your browser does not support video playback.
+        </video>
+        <div class="share-info">
+            <div class="share-title">{{ title }}</div>
+            <div class="share-meta">Shared via UClip</div>
+        </div>
+    </div>
+    <div class="share-branding">
+        Powered by <a href="https://github.com/YOUR_USERNAME/uclip">UClip</a>
+    </div>
+</body>
+</html>

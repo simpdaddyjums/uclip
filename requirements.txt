@@ -1,3 +1,4 @@
 flask==3.1.0
-yt-dlp>=2024.12.1
+yt-dlp[default]>=2024.12.1
 gunicorn==23.0.0
+faster-whisper>=1.0.0

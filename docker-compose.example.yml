@@ -1,0 +1,17 @@
+services:
+  uclip:
+    build: .
+    # Or use a pre-built image:
+    # image: YOUR_DOCKERHUB_USERNAME/uclip:latest
+    container_name: uclip
+    ports:
+      - "5050:5000"        # Change 5050 to any available port on your host
+    volumes:
+      - ./data:/app/data                        # Database persistence
+      - /path/to/your/downloads:/downloads      # Where videos are saved
+    environment:
+      - DOWNLOAD_DIR=/downloads
+      - DATABASE_PATH=/app/data/uclip.db
+      - SECRET_KEY=change-me-to-something-random
+      - TZ=America/Los_Angeles                  # Your timezone
+    restart: unless-stopped
